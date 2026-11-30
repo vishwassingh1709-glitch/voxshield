@@ -111,6 +111,8 @@ export default function HomeGuard() {
   const recognitionStoppedRef = useRef(false);
   const restartTimerRef = useRef(null);
   const geoWatchRef = useRef(null);
+  const geoPollRef = useRef(null);
+  const bestLocationRef = useRef(null);
   const wakeLockRef = useRef(null);
   const sosActiveRef = useRef(false);
   const mountedRef = useRef(true);
@@ -448,50 +450,85 @@ export default function HomeGuard() {
   }, [registerHelp]);
 
   const startGps = useCallback(() => {
-    if (!navigator.geolocation || !navigator.geolocation.watchPosition) return;
+    if (!navigator.geolocation) return;
 
     if (geoWatchRef.current !== null && navigator.geolocation.clearWatch) {
       navigator.geolocation.clearWatch(geoWatchRef.current);
     }
+    if (geoPollRef.current !== null) {
+      window.clearInterval(geoPollRef.current);
+      geoPollRef.current = null;
+    }
 
-    geoWatchRef.current = navigator.geolocation.watchPosition(
-      (geo) => {
-        const coords = geo.coords || {};
-        const lat = Number(coords.latitude);
-        const lng = Number(coords.longitude);
+    const handlePosition = (geo) => {
+      if (modeRef.current === 'setup') return;
 
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
-        if (lat === 0 && lng === 0) return;
+      const coords = geo.coords || {};
+      const lat = Number(coords.latitude);
+      const lng = Number(coords.longitude);
+      const accuracy = coords.accuracy;
 
-        const loc = {
-          lat,
-          lng,
-          accuracy: Number.isFinite(coords.accuracy) ? Math.round(coords.accuracy) : null,
-          timestamp: new Date(
-            typeof geo.timestamp === 'number' ? geo.timestamp : Date.now()
-          ).toISOString()
-        };
+      if (
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        (lat === 0 && lng === 0) ||
+        !Number.isFinite(accuracy) ||
+        accuracy < 0
+      ) {
+        return;
+      }
 
-        positionRef.current = loc;
-        setPosition(loc);
+      const loc = {
+        lat,
+        lng,
+        accuracy,
+        timestamp: new Date(
+          typeof geo.timestamp === 'number' ? geo.timestamp : Date.now()
+        ).toISOString()
+      };
 
-        if (sosActiveRef.current && sessionIdRef.current) {
-          socket.emit('location-update', { sessionId: sessionIdRef.current, ...loc });
-          fetch(`/api/session/${sessionIdRef.current}/location`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(loc),
-            keepalive: true
-          }).catch(() => {
-            /* socket.io emission is the primary transport */
-          });
-        }
-      },
-      () => {
-        /* keep the last known fix */
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
-    );
+      if (!bestLocationRef.current || accuracy < bestLocationRef.current.accuracy) {
+        bestLocationRef.current = loc;
+      }
+      if (accuracy > 200) return;
+
+      positionRef.current = loc;
+      setPosition(loc);
+
+      if (sosActiveRef.current && sessionIdRef.current) {
+        socket.emit('location-update', { sessionId: sessionIdRef.current, ...loc });
+        fetch(`/api/session/${sessionIdRef.current}/location`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(loc),
+          keepalive: true
+        }).catch(() => {
+          /* socket.io emission is the primary transport */
+        });
+      }
+    };
+
+    const handlePositionError = () => {
+      /* keep the last known fix */
+    };
+    const options = { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 };
+
+    if (navigator.geolocation.watchPosition) {
+      geoWatchRef.current = navigator.geolocation.watchPosition(
+        handlePosition,
+        handlePositionError,
+        options
+      );
+    }
+
+    if (navigator.geolocation.getCurrentPosition) {
+      const pollPosition = () =>
+        navigator.geolocation.getCurrentPosition(handlePosition, handlePositionError, options);
+      pollPosition();
+      geoPollRef.current = window.setInterval(() => {
+        if (modeRef.current !== 'setup') pollPosition();
+      }, 3000);
+    }
   }, []);
 
   const requestWakeLock = useCallback(async () => {
@@ -559,6 +596,10 @@ export default function HomeGuard() {
       navigator.geolocation.clearWatch(geoWatchRef.current);
       geoWatchRef.current = null;
     }
+    if (geoPollRef.current !== null) {
+      window.clearInterval(geoPollRef.current);
+      geoPollRef.current = null;
+    }
 
     if (wakeLockRef.current) {
       try {
@@ -602,6 +643,7 @@ export default function HomeGuard() {
     latestPreSosClipRef.current = null;
     pendingFlushRef.current = null;
     sosActiveRef.current = false;
+    bestLocationRef.current = null;
     positionRef.current = null;
     setPosition(null);
     setWhatsappUrl('');
