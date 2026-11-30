@@ -1,12 +1,11 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import tailwindcss from 'tailwindcss';
-import autoprefixer from 'autoprefixer';
 
 export default defineConfig({
   plugins: [react()],
   server: {
     port: 5173,
+    strictPort: true,
     proxy: {
       '/api': {
         target: 'http://localhost:5000',
@@ -19,24 +18,6 @@ export default defineConfig({
       }
     }
   },
-  css: {
-    postcss: {
-      plugins: [
-        tailwindcss({
-          content: ['./index.html', './src/**/*.{js,jsx}'],
-          theme: {
-            extend: {
-              colors: {
-                oled: '#0A0A0A',
-                panel: '#0F1011'
-              }
-            }
-          }
-        }),
-        autoprefixer()
-      ]
-    }
-  },
   build: {
     outDir: 'dist',
     sourcemap: false,
@@ -45,7 +26,8 @@ export default defineConfig({
         manualChunks: {
           react: ['react', 'react-dom'],
           leaflet: ['leaflet'],
-          realtime: ['socket.io-client']
+          realtime: ['socket.io-client'],
+          icons: ['lucide-react']
         }
       }
     }
