@@ -53,7 +53,7 @@ function App() {
       <HomeGuard />
     );
 
-  return <div className="min-h-screen bg-night text-zinc-100">{page}</div>;
+  return <div className="min-h-screen text-white">{page}</div>;
 }
 
 export default App;

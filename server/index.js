@@ -9,18 +9,24 @@ const { Server } = require('socket.io');
 
 const PORT = Number(process.env.PORT) || 5000;
 const HOST = '0.0.0.0';
+const BASE_URL = process.env.PUBLIC_URL || `http://localhost:${PORT}`;
 
 const CLIENT_DIST = path.join(__dirname, '..', 'client', 'dist');
 const CLIENT_INDEX = path.join(CLIENT_DIST, 'index.html');
 
-const MAX_LOCATION_HISTORY = 500;
-const MAX_AUDIO_CLIPS = 60;
+const MAX_LOCATION_HISTORY = 720;
+const MAX_AUDIO_CLIPS = 120;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 /* -------------------------------------------------------------------------- */
 /* In-memory sessions                                                         */
-/* sessions[sessionId] = { phone, lat, lng, locationHistory, audioClips,      */
-/*                         triggeredAt }                                      */
+/* sessions[sessionId] = {                                                     */
+/*   phone, parentEmail, triggeredAt,                                         */
+/*   currentLocation: { lat, lng, accuracy, timestamp } | null,               */
+/*   locationHistory: [{ lat, lng, accuracy, timestamp }],                    */
+/*   audioClips: [{ id, dataUrl, mimeType, timestamp, label }]                */
+/* }                                                                          */
 /* -------------------------------------------------------------------------- */
 
 const sessions = Object.create(null);
@@ -33,15 +39,29 @@ function normalizeSessionId(value) {
 
 function normalizePhone(value) {
   if (typeof value !== 'string' && typeof value !== 'number') return '';
-  return String(value)
-    .replace(/[^\d+]/g, '')
-    .slice(0, 20);
+
+  let digits = String(value).replace(/\D/g, '');
+  if (digits.length === 10) digits = `91${digits}`;
+  return digits.slice(0, 15);
+}
+
+function normalizeEmail(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 254 || !EMAIL_PATTERN.test(trimmed)) return '';
+  return trimmed;
 }
 
 function normalizeCoordinate(value, limit) {
   const numeric = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(numeric) || Math.abs(numeric) > limit) return null;
   return numeric;
+}
+
+function normalizeAccuracy(value) {
+  const numeric = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(numeric) || numeric < 0) return null;
+  return Math.round(numeric * 10) / 10;
 }
 
 function normalizeTimestamp(value) {
@@ -60,60 +80,85 @@ function parseAudioDataUrl(value) {
   const trimmed = value.trim();
   const match = AUDIO_DATA_URL_PATTERN.exec(trimmed);
   if (!match) return null;
-  return { mimeType: match[1], base64: match[2], dataUrl: trimmed };
+
+  const base64 = match[2];
+  if (!base64) return null;
+
+  return { mimeType: match[1], base64, dataUrl: trimmed };
 }
 
-function normalizeAudio(value) {
-  const parsed = parseAudioDataUrl(value);
-  return parsed ? parsed.dataUrl : null;
+function audioMimeType(parsed) {
+  const base = parsed.mimeType.toLowerCase().split(';')[0].trim();
+  return base === 'audio/mp4' ? 'audio/mp4' : 'audio/webm';
 }
 
-function addLocation(session, lat, lng, timestamp) {
-  session.lat = lat;
-  session.lng = lng;
-  session.locationHistory.push({ lat, lng, timestamp });
+function addLocation(session, location) {
+  const { lat, lng, accuracy, timestamp } = location;
+  const point = { lat, lng, accuracy, timestamp };
+
+  const last = session.locationHistory[session.locationHistory.length - 1];
+  if (last && last.timestamp === timestamp && last.lat === lat && last.lng === lng) {
+    return false;
+  }
+
+  session.currentLocation = point;
+  session.locationHistory.push(point);
 
   if (session.locationHistory.length > MAX_LOCATION_HISTORY) {
     session.locationHistory.splice(0, session.locationHistory.length - MAX_LOCATION_HISTORY);
   }
+
+  return true;
 }
 
-function addAudioClip(session, audioBase64, timestamp) {
-  session.audioClips.push({
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    audioBase64,
-    timestamp
-  });
+function addAudioClip(session, parsed, timestamp, label, audioId) {
+  if (audioId) {
+    const key = String(audioId).slice(0, 100);
+    if (session.seenClipIds.has(key)) return null;
+    session.seenClipIds.add(key);
+  }
+
+  const clip = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+    dataUrl: parsed.dataUrl,
+    mimeType: audioMimeType(parsed),
+    timestamp,
+    label:
+      label ||
+      (session.audioClips.length === 0
+        ? 'Pre-SOS 5s Clip'
+        : `Live Clip ${session.audioClips.length}`)
+  };
+
+  session.audioClips.push(clip);
 
   if (session.audioClips.length > MAX_AUDIO_CLIPS) {
     session.audioClips.splice(0, session.audioClips.length - MAX_AUDIO_CLIPS);
   }
+
+  return clip;
 }
 
-function createOrUpdateSession({ sessionId, phone, lat, lng, audioBase64, timestamp }) {
+function ensureSession(sessionId, { phone, parentEmail, timestamp } = {}) {
   const isNew = !sessions[sessionId];
   let session = sessions[sessionId];
 
   if (!session) {
     session = sessions[sessionId] = {
       phone: '',
-      lat: null,
-      lng: null,
+      parentEmail: '',
+      triggeredAt: normalizeTimestamp(timestamp),
+      currentLocation: null,
       locationHistory: [],
       audioClips: [],
-      triggeredAt: normalizeTimestamp(timestamp)
+      seenClipIds: new Set()
     };
   }
 
   if (phone) session.phone = phone;
-  if (lat !== null && lng !== null) addLocation(session, lat, lng, normalizeTimestamp(timestamp));
-  if (audioBase64) addAudioClip(session, audioBase64, normalizeTimestamp(timestamp));
+  if (parentEmail) session.parentEmail = parentEmail;
 
   return { session, isNew };
-}
-
-function sessionRoom(sessionId) {
-  return `session:${sessionId}`;
 }
 
 function snapshot(sessionId) {
@@ -123,11 +168,11 @@ function snapshot(sessionId) {
   return {
     sessionId,
     phone: session.phone,
-    lat: session.lat,
-    lng: session.lng,
-    locationHistory: session.locationHistory.slice(),
-    audioClips: session.audioClips.slice(),
-    triggeredAt: session.triggeredAt
+    parentEmail: session.parentEmail,
+    triggeredAt: session.triggeredAt,
+    currentLocation: session.currentLocation ? { ...session.currentLocation } : null,
+    locationHistory: session.locationHistory.map((point) => ({ ...point })),
+    audioClips: session.audioClips.map((clip) => ({ ...clip }))
   };
 }
 
@@ -139,45 +184,15 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
-  maxHttpBufferSize: 1e7,
+  maxHttpBufferSize: 25e6,
   pingTimeout: 60000,
   pingInterval: 25000
 });
 
 function broadcastSession(sessionId) {
   const payload = snapshot(sessionId);
-  if (payload) io.to(sessionRoom(sessionId)).emit('session-updated', payload);
+  if (payload) io.to(sessionId).emit('session-updated', payload);
   return payload;
-}
-
-function applySosPayload(payload = {}) {
-  const sessionId = normalizeSessionId(payload.sessionId);
-  if (!sessionId) return null;
-
-  let lat = normalizeCoordinate(payload.lat, 90);
-  let lng = normalizeCoordinate(payload.lng, 180);
-
-  if (lat === 0 && lng === 0) {
-    lat = null;
-    lng = null;
-  }
-
-  const { isNew } = createOrUpdateSession({
-    sessionId,
-    phone: normalizePhone(payload.phone),
-    lat,
-    lng,
-    audioBase64: normalizeAudio(payload.audioBase64),
-    timestamp: payload.timestamp
-  });
-
-  broadcastSession(sessionId);
-
-  if (isNew) {
-    notifyN8nWebhook(sessionId);
-  }
-
-  return sessionId;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -195,21 +210,18 @@ async function notifyN8nWebhook(sessionId) {
     return;
   }
 
-  const cleanPhone = String(session.phone || '').replace(/\D/g, '');
-  const lat = session.lat;
-  const lng = session.lng;
+  const location = session.currentLocation || {};
+  const lat = typeof location.lat === 'number' ? location.lat : null;
+  const lng = typeof location.lng === 'number' ? location.lng : null;
 
   const payload = {
-    phone: cleanPhone,
+    phone: String(session.phone || '').replace(/\D/g, ''),
+    parentEmail: session.parentEmail || '',
     lat,
     lng,
-    mapsUrl: 'https://www.google.com/maps?q=' + lat + ',' + lng,
-    liveLink: (process.env.PUBLIC_URL || 'http://localhost:5000') + '/view/' + sessionId,
-    audioUrl:
-      (process.env.PUBLIC_URL || 'http://localhost:5000') +
-      '/api/audio/' +
-      sessionId +
-      '/latest',
+    mapsUrl: `https://www.google.com/maps?q=${lat},${lng}`,
+    liveLink: `${BASE_URL}/view/${sessionId}`,
+    audioUrl: `${BASE_URL}/api/audio/${sessionId}/latest`,
     timestamp: new Date().toISOString()
   };
 
@@ -235,48 +247,128 @@ async function notifyN8nWebhook(sessionId) {
   }
 }
 
+/* -------------------------------------------------------------------------- */
+/* Payload application                                                       */
+/* -------------------------------------------------------------------------- */
+
+function applySosPayload(payload = {}) {
+  const sessionId = normalizeSessionId(payload.sessionId);
+  if (!sessionId) return null;
+
+  const timestamp = normalizeTimestamp(payload.timestamp);
+  const { session, isNew } = ensureSession(sessionId, {
+    phone: normalizePhone(payload.phone),
+    parentEmail: normalizeEmail(payload.parentEmail),
+    timestamp
+  });
+
+  if (!isNew) {
+    const phone = normalizePhone(payload.phone);
+    const parentEmail = normalizeEmail(payload.parentEmail);
+    if (phone) session.phone = phone;
+    if (parentEmail) session.parentEmail = parentEmail;
+  }
+
+  let lat = normalizeCoordinate(payload.lat, 90);
+  let lng = normalizeCoordinate(payload.lng, 180);
+  if (lat === 0 && lng === 0) {
+    lat = null;
+    lng = null;
+  }
+
+  if (lat !== null && lng !== null) {
+    addLocation(session, {
+      lat,
+      lng,
+      accuracy: normalizeAccuracy(payload.accuracy),
+      timestamp
+    });
+  }
+
+  const audio = parseAudioDataUrl(payload.audioBase64);
+  if (audio) {
+    addAudioClip(session, audio, timestamp, 'Pre-SOS 5s Clip', payload.audioId);
+  }
+
+  const triggerAudio = parseAudioDataUrl(payload.triggerAudioBase64);
+  if (triggerAudio) {
+    addAudioClip(session, triggerAudio, timestamp, 'Live Trigger Clip', payload.triggerAudioId);
+  }
+
+  broadcastSession(sessionId);
+
+  if (isNew) {
+    void notifyN8nWebhook(sessionId);
+  }
+
+  return sessionId;
+}
+
+function applyLocationUpdate(payload = {}) {
+  const sessionId = normalizeSessionId(payload.sessionId);
+  const session = sessionId ? sessions[sessionId] : null;
+  if (!session) return null;
+
+  const lat = normalizeCoordinate(payload.lat, 90);
+  const lng = normalizeCoordinate(payload.lng, 180);
+  if (lat === null || lng === null) return null;
+
+  const changed = addLocation(session, {
+    lat,
+    lng,
+    accuracy: normalizeAccuracy(payload.accuracy),
+    timestamp: normalizeTimestamp(payload.timestamp)
+  });
+
+  if (changed) broadcastSession(sessionId);
+  return changed ? sessionId : null;
+}
+
+function applyAudioChunk(payload = {}) {
+  const sessionId = normalizeSessionId(payload.sessionId);
+  const session = sessionId ? sessions[sessionId] : null;
+  if (!session) return null;
+
+  const audio = parseAudioDataUrl(payload.audioBase64);
+  if (!audio) return null;
+
+  addAudioClip(
+    session,
+    audio,
+    normalizeTimestamp(payload.timestamp),
+    typeof payload.label === 'string' && payload.label.trim() ? payload.label.trim().slice(0, 60) : '',
+    payload.audioId
+  );
+
+  broadcastSession(sessionId);
+  return sessionId;
+}
+
 io.on('connection', (socket) => {
   socket.on('watch-session', (payload = {}) => {
     const sessionId = normalizeSessionId(payload.sessionId);
     if (!sessionId) return;
 
-    socket.join(sessionRoom(sessionId));
+    socket.join(sessionId);
     const state = snapshot(sessionId);
     if (state) socket.emit('session-state', state);
   });
 
   socket.on('unwatch-session', (payload = {}) => {
     const sessionId = normalizeSessionId(payload.sessionId);
-    if (sessionId) socket.leave(sessionRoom(sessionId));
+    if (sessionId) socket.leave(sessionId);
   });
 
   socket.on('sos-triggered', (payload = {}) => {
     applySosPayload(payload);
   });
 
-  socket.on('location-ping', (payload = {}) => {
-    const sessionId = normalizeSessionId(payload.sessionId);
-    const session = sessionId ? sessions[sessionId] : null;
-    if (!session) return;
-
-    const lat = normalizeCoordinate(payload.lat, 90);
-    const lng = normalizeCoordinate(payload.lng, 180);
-    if (lat === null || lng === null || (lat === 0 && lng === 0)) return;
-
-    addLocation(session, lat, lng, normalizeTimestamp(payload.timestamp));
-    broadcastSession(sessionId);
+  socket.on('location-update', (payload = {}) => {
+    applyLocationUpdate(payload);
   });
 
-  socket.on('audio-clip', (payload = {}) => {
-    const sessionId = normalizeSessionId(payload.sessionId);
-    const session = sessionId ? sessions[sessionId] : null;
-    if (!session) return;
-
-    const audioBase64 = normalizeAudio(payload.audioBase64);
-    if (!audioBase64) return;
-
-    addAudioClip(session, audioBase64, normalizeTimestamp(payload.timestamp));
-    broadcastSession(sessionId);
+  socket.on('audio-chunk', (payload = {}) => {
+    applyAudioChunk(payload);
   });
 });
 
@@ -298,6 +390,7 @@ app.get('/api/health', (req, res) => {
 
 app.post('/api/sos', (req, res) => {
   const sessionId = normalizeSessionId(req.body && req.body.sessionId);
+
   if (!sessionId) {
     res.status(400).json({ ok: false, error: 'A valid sessionId is required.' });
     return;
@@ -305,6 +398,73 @@ app.post('/api/sos', (req, res) => {
 
   applySosPayload(req.body);
   res.status(201).json({ ok: true, sessionId, session: snapshot(sessionId) });
+});
+
+app.post('/api/session/:sessionId/location', (req, res) => {
+  const sessionId = normalizeSessionId(req.params.sessionId);
+  const session = sessionId ? sessions[sessionId] : null;
+
+  if (!session) {
+    res.status(404).json({ ok: false, error: 'Session not found.' });
+    return;
+  }
+
+  const lat = normalizeCoordinate(req.body && req.body.lat, 90);
+  const lng = normalizeCoordinate(req.body && req.body.lng, 180);
+
+  if (lat === null || lng === null) {
+    res.status(400).json({ ok: false, error: 'Valid lat and lng are required.' });
+    return;
+  }
+
+  addLocation(session, {
+    lat,
+    lng,
+    accuracy: normalizeAccuracy(req.body.accuracy),
+    timestamp: normalizeTimestamp(req.body.timestamp)
+  });
+
+  broadcastSession(sessionId);
+  res.status(201).json({ ok: true, sessionId, currentLocation: session.currentLocation });
+});
+
+app.post('/api/session/:sessionId/audio', (req, res) => {
+  const sessionId = normalizeSessionId(req.params.sessionId);
+  const session = sessionId ? sessions[sessionId] : null;
+
+  if (!session) {
+    res.status(404).json({ ok: false, error: 'Session not found.' });
+    return;
+  }
+
+  const audio = parseAudioDataUrl(req.body && req.body.audioBase64);
+
+  if (!audio) {
+    res.status(400).json({ ok: false, error: 'A valid audio data URL is required.' });
+    return;
+  }
+
+  const label =
+    typeof req.body.label === 'string' && req.body.label.trim()
+      ? req.body.label.trim().slice(0, 60)
+      : '';
+
+  const clip = addAudioClip(
+    session,
+    audio,
+    normalizeTimestamp(req.body.timestamp),
+    label,
+    req.body.audioId
+  );
+
+  broadcastSession(sessionId);
+  res.status(201).json({
+    ok: true,
+    sessionId,
+    clipId: clip ? clip.id : null,
+    duplicate: !clip,
+    clipCount: session.audioClips.length
+  });
 });
 
 app.get('/api/session/:sessionId', (req, res) => {
@@ -329,7 +489,7 @@ app.get('/api/audio/:sessionId/latest', (req, res) => {
   }
 
   const latestClip = session.audioClips[session.audioClips.length - 1];
-  const parsed = latestClip ? parseAudioDataUrl(latestClip.audioBase64) : null;
+  const parsed = latestClip ? parseAudioDataUrl(latestClip.dataUrl) : null;
 
   if (!parsed) {
     res.status(404).json({ ok: false, error: 'No audio clip available yet.' });
@@ -337,11 +497,8 @@ app.get('/api/audio/:sessionId/latest', (req, res) => {
   }
 
   const audioBuffer = Buffer.from(parsed.base64, 'base64');
-  const contentType = parsed.mimeType.toLowerCase().startsWith('audio/webm')
-    ? 'audio/webm'
-    : parsed.mimeType;
 
-  res.set('Content-Type', contentType);
+  res.set('Content-Type', latestClip.mimeType || audioMimeType(parsed));
   res.set('Content-Length', String(audioBuffer.length));
   res.set('Cache-Control', 'no-store');
   res.send(audioBuffer);
@@ -388,11 +545,14 @@ server.on('error', (err) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log('VoxShield one-tap emergency server');
-  console.log(`  App       : http://localhost:${PORT}`);
-  console.log(`  Health    : http://localhost:${PORT}/api/health`);
+  console.log('VoxShield voice guard server');
+  console.log(`  App       : ${BASE_URL}`);
+  console.log(`  Health    : ${BASE_URL}/api/health`);
   console.log(`  Socket.io : ws://localhost:${PORT}/socket.io`);
   console.log(`  Client    : ${CLIENT_DIST}`);
+  if (!process.env.N8N_WEBHOOK_URL) {
+    console.log('  n8n       : N8N_WEBHOOK_URL not set — webhook dispatch disabled.');
+  }
 });
 
 let shuttingDown = false;
