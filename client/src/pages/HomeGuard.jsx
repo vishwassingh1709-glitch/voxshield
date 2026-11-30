@@ -80,6 +80,7 @@ export default function HomeGuard() {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
   const [now, setNow] = useState(() => new Date());
+  const [whatsappLink, setWhatsappLink] = useState('');
 
   const phoneRef = useRef(phone);
   const startingRef = useRef(false);
@@ -159,7 +160,9 @@ export default function HomeGuard() {
     const liveLink = `${window.location.origin}/view/${sessionId}`;
     const message = WHATSAPP_PREFIX + liveLink;
 
-    window.location.href = `https://wa.me/91${phoneRef.current}?text=${encodeURIComponent(message)}`;
+    setWhatsappLink(
+      `https://wa.me/91${phoneRef.current}?text=${encodeURIComponent(message)}`
+    );
   }, [emitLocationPing]);
 
   const registerShout = useCallback(
@@ -456,6 +459,7 @@ export default function HomeGuard() {
     sessionIdRef.current = '';
     lastChunkRef.current = '';
     startingRef.current = false;
+    setWhatsappLink('');
     setActivated(false);
     setStarting(false);
     setError('');
@@ -503,6 +507,7 @@ export default function HomeGuard() {
     lastChunkRef.current = '';
     activatedRef.current = true;
 
+    setWhatsappLink('');
     setNow(new Date());
     setStarting(false);
     setActivated(true);
@@ -548,6 +553,18 @@ export default function HomeGuard() {
         <p className="mt-4 text-[10px] uppercase tracking-[0.34em] text-[#27272a]">
           {now.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' })}
         </p>
+
+        {whatsappLink ? (
+          <a
+            href={whatsappLink}
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Open WhatsApp fallback with the live evidence link"
+            className="absolute bottom-16 rounded-lg px-4 py-2 text-[9px] uppercase tracking-[0.26em] text-[#7f1d1d] underline underline-offset-4 transition hover:text-[#b91c1c] focus-visible:text-[#b91c1c] focus-visible:outline-none"
+          >
+            WhatsApp fallback
+          </a>
+        ) : null}
 
         <button
           type="button"

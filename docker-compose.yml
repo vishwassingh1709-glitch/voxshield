@@ -1,13 +1,28 @@
 services:
   voxshield:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: voxshield:latest
+    build: .
     container_name: voxshield
     ports:
       - "5000:5000"
     environment:
-      - PORT=5000
-      - NODE_ENV=production
+      PORT: "5000"
+      N8N_WEBHOOK_URL: http://n8n:5678/webhook/voxshield-sos
+      PUBLIC_URL: http://localhost:5000
+    depends_on:
+      - n8n
     restart: unless-stopped
+
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: n8n
+    ports:
+      - "5678:5678"
+    environment:
+      GENERIC_TIMEZONE: Asia/Kolkata
+      WEBHOOK_URL: http://localhost:5678/
+    volumes:
+      - n8n_data:/home/node/.n8n
+    restart: unless-stopped
+
+volumes:
+  n8n_data:

@@ -53,11 +53,19 @@ function normalizeTimestamp(value) {
   return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
 }
 
-function normalizeAudio(value) {
+const AUDIO_DATA_URL_PATTERN = /^data:(audio\/[a-z0-9.+-]+(?:;[a-z0-9=.+-]+)*);base64,([A-Za-z0-9+/=]+)$/i;
+
+function parseAudioDataUrl(value) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
-  if (!trimmed) return null;
-  return /^data:audio\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(trimmed) ? trimmed : null;
+  const match = AUDIO_DATA_URL_PATTERN.exec(trimmed);
+  if (!match) return null;
+  return { mimeType: match[1], base64: match[2], dataUrl: trimmed };
+}
+
+function normalizeAudio(value) {
+  const parsed = parseAudioDataUrl(value);
+  return parsed ? parsed.dataUrl : null;
 }
 
 function addLocation(session, lat, lng, timestamp) {
@@ -154,7 +162,7 @@ function applySosPayload(payload = {}) {
     lng = null;
   }
 
-  createOrUpdateSession({
+  const { isNew } = createOrUpdateSession({
     sessionId,
     phone: normalizePhone(payload.phone),
     lat,
@@ -164,7 +172,67 @@ function applySosPayload(payload = {}) {
   });
 
   broadcastSession(sessionId);
+
+  if (isNew) {
+    notifyN8nWebhook(sessionId);
+  }
+
   return sessionId;
+}
+
+/* -------------------------------------------------------------------------- */
+/* n8n automation webhook                                                     */
+/* -------------------------------------------------------------------------- */
+
+async function notifyN8nWebhook(sessionId) {
+  const webhookUrl = process.env.N8N_WEBHOOK_URL;
+  const session = sessions[sessionId];
+
+  if (!session) return;
+
+  if (!webhookUrl) {
+    console.warn('[voxshield] N8N_WEBHOOK_URL is not configured; skipping n8n notification.');
+    return;
+  }
+
+  const cleanPhone = String(session.phone || '').replace(/\D/g, '');
+  const lat = session.lat;
+  const lng = session.lng;
+
+  const payload = {
+    phone: cleanPhone,
+    lat,
+    lng,
+    mapsUrl: 'https://www.google.com/maps?q=' + lat + ',' + lng,
+    liveLink: (process.env.PUBLIC_URL || 'http://localhost:5000') + '/view/' + sessionId,
+    audioUrl:
+      (process.env.PUBLIC_URL || 'http://localhost:5000') +
+      '/api/audio/' +
+      sessionId +
+      '/latest',
+    timestamp: new Date().toISOString()
+  };
+
+  try {
+    const response = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    if (!response.ok) {
+      console.error(
+        `[voxshield] n8n webhook responded HTTP ${response.status} for session ${sessionId}`
+      );
+    } else {
+      console.log(`[voxshield] n8n webhook notified for session ${sessionId}`);
+    }
+  } catch (error) {
+    console.error(
+      `[voxshield] n8n webhook failed for session ${sessionId}:`,
+      error && error.message ? error.message : error
+    );
+  }
 }
 
 io.on('connection', (socket) => {
@@ -249,6 +317,34 @@ app.get('/api/session/:sessionId', (req, res) => {
   }
 
   res.json({ ok: true, session });
+});
+
+app.get('/api/audio/:sessionId/latest', (req, res) => {
+  const sessionId = normalizeSessionId(req.params.sessionId);
+  const session = sessionId ? sessions[sessionId] : null;
+
+  if (!session) {
+    res.status(404).json({ ok: false, error: 'Session not found.' });
+    return;
+  }
+
+  const latestClip = session.audioClips[session.audioClips.length - 1];
+  const parsed = latestClip ? parseAudioDataUrl(latestClip.audioBase64) : null;
+
+  if (!parsed) {
+    res.status(404).json({ ok: false, error: 'No audio clip available yet.' });
+    return;
+  }
+
+  const audioBuffer = Buffer.from(parsed.base64, 'base64');
+  const contentType = parsed.mimeType.toLowerCase().startsWith('audio/webm')
+    ? 'audio/webm'
+    : parsed.mimeType;
+
+  res.set('Content-Type', contentType);
+  res.set('Content-Length', String(audioBuffer.length));
+  res.set('Cache-Control', 'no-store');
+  res.send(audioBuffer);
 });
 
 /* -------------------------------------------------------------------------- */
