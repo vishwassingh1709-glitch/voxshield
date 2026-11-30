@@ -1,9 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import Home from './pages/Home.jsx';
-import Guard from './pages/Guard.jsx';
-import Dashboard from './pages/Dashboard.jsx';
-
-const ROUTES = new Set(['/', '/guard', '/dashboard']);
+import HomeGuard from './pages/HomeGuard.jsx';
+import ViewEvidence from './pages/ViewEvidence.jsx';
 
 function normalizePath(value) {
   if (!value) return '/';
@@ -12,6 +9,15 @@ function normalizePath(value) {
     return clean.replace(/\/+$/, '') || '/';
   }
   return clean || '/';
+}
+
+function matchRoute(path) {
+  if (path === '/') return { name: 'home' };
+
+  const viewMatch = path.match(/^\/view\/([A-Za-z0-9_-]{1,100})$/);
+  if (viewMatch) return { name: 'view', sessionId: viewMatch[1] };
+
+  return { name: 'unknown' };
 }
 
 function App() {
@@ -34,18 +40,18 @@ function App() {
     window.scrollTo(0, 0);
   }, []);
 
-  useEffect(() => {
-    if (!ROUTES.has(path)) navigate('/', { replace: true });
-  }, [navigate, path]);
+  const route = matchRoute(path);
 
-  let page;
-  if (path === '/guard') {
-    page = <Guard navigate={navigate} />;
-  } else if (path === '/dashboard') {
-    page = <Dashboard navigate={navigate} />;
-  } else {
-    page = <Home navigate={navigate} />;
-  }
+  useEffect(() => {
+    if (route.name === 'unknown') navigate('/', { replace: true });
+  }, [navigate, route.name]);
+
+  const page =
+    route.name === 'view' ? (
+      <ViewEvidence key={route.sessionId} sessionId={route.sessionId} />
+    ) : (
+      <HomeGuard />
+    );
 
   return <div className="min-h-screen bg-night text-zinc-100">{page}</div>;
 }

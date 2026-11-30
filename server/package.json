@@ -2,7 +2,7 @@
   "name": "voxshield-server",
   "version": "1.0.0",
   "private": true,
-  "description": "Unified Express + Socket.io backend for VoxShield, serving the REST API, realtime evidence stream, and built React frontend on a single port.",
+  "description": "VoxShield Express + Socket.io backend: in-memory SOS sessions, live GPS and audio streaming, and the built React frontend on one port.",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"

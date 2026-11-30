@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "VoxShield React client: stealth victim guard and live guardian command dashboard.",
+  "description": "VoxShield React client: one-tap stealth guard and live evidence viewer.",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

@@ -14,46 +14,34 @@ const CLIENT_DIST = path.join(__dirname, '..', 'client', 'dist');
 const CLIENT_INDEX = path.join(CLIENT_DIST, 'index.html');
 
 const MAX_LOCATION_HISTORY = 500;
-
-const DANGER_KEYWORDS = [
-  'bachao',
-  'help',
-  'chhodo',
-  'gaadi roko',
-  'roko',
-  'galat rasta',
-  'galat',
-  'police',
-  'save me',
-  'mat karo',
-  'door hato',
-  'dar lag raha'
-];
+const MAX_AUDIO_CLIPS = 60;
+const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
 
 /* -------------------------------------------------------------------------- */
-/* In-memory session state                                                    */
+/* In-memory sessions                                                         */
+/* sessions[sessionId] = { phone, lat, lng, locationHistory, audioClips,      */
+/*                         triggeredAt }                                      */
 /* -------------------------------------------------------------------------- */
 
-function freshSessionState() {
-  return {
-    status: 'SAFE',
-    deviceConnected: false,
-    guardSocketId: null,
-    secretPhrase: '',
-    contactName: '',
-    triggerReason: null,
-    triggeredAt: null,
-    currentLocation: null,
-    locationHistory: [],
-    transcripts: [],
-    audioClips: []
-  };
+const sessions = Object.create(null);
+
+function normalizeSessionId(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return SESSION_ID_PATTERN.test(trimmed) ? trimmed : null;
 }
 
-let sessionState = freshSessionState();
+function normalizePhone(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  return String(value)
+    .replace(/[^\d+]/g, '')
+    .slice(0, 20);
+}
 
-function nextId() {
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+function normalizeCoordinate(value, limit) {
+  const numeric = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(numeric) || Math.abs(numeric) > limit) return null;
+  return numeric;
 }
 
 function normalizeTimestamp(value) {
@@ -65,57 +53,74 @@ function normalizeTimestamp(value) {
   return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
 }
 
-function normalizeLocation(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  if (typeof raw.lat !== 'number' || typeof raw.lng !== 'number') return null;
-  if (!Number.isFinite(raw.lat) || !Number.isFinite(raw.lng)) return null;
-  if (raw.lat < -90 || raw.lat > 90 || raw.lng < -180 || raw.lng > 180) return null;
+function normalizeAudio(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return /^data:audio\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/i.test(trimmed) ? trimmed : null;
+}
+
+function addLocation(session, lat, lng, timestamp) {
+  session.lat = lat;
+  session.lng = lng;
+  session.locationHistory.push({ lat, lng, timestamp });
+
+  if (session.locationHistory.length > MAX_LOCATION_HISTORY) {
+    session.locationHistory.splice(0, session.locationHistory.length - MAX_LOCATION_HISTORY);
+  }
+}
+
+function addAudioClip(session, audioBase64, timestamp) {
+  session.audioClips.push({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    audioBase64,
+    timestamp
+  });
+
+  if (session.audioClips.length > MAX_AUDIO_CLIPS) {
+    session.audioClips.splice(0, session.audioClips.length - MAX_AUDIO_CLIPS);
+  }
+}
+
+function createOrUpdateSession({ sessionId, phone, lat, lng, audioBase64, timestamp }) {
+  const isNew = !sessions[sessionId];
+  let session = sessions[sessionId];
+
+  if (!session) {
+    session = sessions[sessionId] = {
+      phone: '',
+      lat: null,
+      lng: null,
+      locationHistory: [],
+      audioClips: [],
+      triggeredAt: normalizeTimestamp(timestamp)
+    };
+  }
+
+  if (phone) session.phone = phone;
+  if (lat !== null && lng !== null) addLocation(session, lat, lng, normalizeTimestamp(timestamp));
+  if (audioBase64) addAudioClip(session, audioBase64, normalizeTimestamp(timestamp));
+
+  return { session, isNew };
+}
+
+function sessionRoom(sessionId) {
+  return `session:${sessionId}`;
+}
+
+function snapshot(sessionId) {
+  const session = sessions[sessionId];
+  if (!session) return null;
 
   return {
-    lat: raw.lat,
-    lng: raw.lng,
-    accuracy:
-      typeof raw.accuracy === 'number' && Number.isFinite(raw.accuracy) ? raw.accuracy : null,
-    speed: typeof raw.speed === 'number' && Number.isFinite(raw.speed) ? raw.speed : null,
-    timestamp: normalizeTimestamp(raw.timestamp)
+    sessionId,
+    phone: session.phone,
+    lat: session.lat,
+    lng: session.lng,
+    locationHistory: session.locationHistory.slice(),
+    audioClips: session.audioClips.slice(),
+    triggeredAt: session.triggeredAt
   };
-}
-
-function rememberLocation(location) {
-  sessionState.currentLocation = location;
-  sessionState.locationHistory.push({
-    lat: location.lat,
-    lng: location.lng,
-    timestamp: location.timestamp
-  });
-
-  if (sessionState.locationHistory.length > MAX_LOCATION_HISTORY) {
-    sessionState.locationHistory.splice(
-      0,
-      sessionState.locationHistory.length - MAX_LOCATION_HISTORY
-    );
-  }
-}
-
-function findMatchedKeywords(text) {
-  const haystack = text.toLowerCase();
-  const candidates = [...DANGER_KEYWORDS];
-
-  const phrase = typeof sessionState.secretPhrase === 'string' ? sessionState.secretPhrase.trim() : '';
-  if (phrase) {
-    candidates.push(phrase);
-    for (const word of phrase.split(/\s+/)) {
-      if (word.length >= 3) candidates.push(word);
-    }
-  }
-
-  const seen = new Set();
-  return candidates.filter((candidate) => {
-    const needle = candidate.toLowerCase().trim();
-    if (!needle || seen.has(needle)) return false;
-    seen.add(needle);
-    return haystack.includes(needle);
-  });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -131,114 +136,84 @@ const io = new Server(server, {
   pingInterval: 25000
 });
 
+function broadcastSession(sessionId) {
+  const payload = snapshot(sessionId);
+  if (payload) io.to(sessionRoom(sessionId)).emit('session-updated', payload);
+  return payload;
+}
+
+function applySosPayload(payload = {}) {
+  const sessionId = normalizeSessionId(payload.sessionId);
+  if (!sessionId) return null;
+
+  let lat = normalizeCoordinate(payload.lat, 90);
+  let lng = normalizeCoordinate(payload.lng, 180);
+
+  if (lat === 0 && lng === 0) {
+    lat = null;
+    lng = null;
+  }
+
+  createOrUpdateSession({
+    sessionId,
+    phone: normalizePhone(payload.phone),
+    lat,
+    lng,
+    audioBase64: normalizeAudio(payload.audioBase64),
+    timestamp: payload.timestamp
+  });
+
+  broadcastSession(sessionId);
+  return sessionId;
+}
+
 io.on('connection', (socket) => {
-  socket.emit('sync-state', sessionState);
+  socket.on('watch-session', (payload = {}) => {
+    const sessionId = normalizeSessionId(payload.sessionId);
+    if (!sessionId) return;
 
-  socket.on('request-sync', () => {
-    socket.emit('sync-state', sessionState);
+    socket.join(sessionRoom(sessionId));
+    const state = snapshot(sessionId);
+    if (state) socket.emit('session-state', state);
   });
 
-  socket.on('guard-armed', (payload = {}) => {
-    sessionState.deviceConnected = true;
-    sessionState.guardSocketId = socket.id;
-    sessionState.secretPhrase =
-      typeof payload.secretPhrase === 'string' ? payload.secretPhrase : '';
-    sessionState.contactName =
-      typeof payload.contactName === 'string' ? payload.contactName : '';
-
-    const location = normalizeLocation(payload.location);
-    if (location) rememberLocation(location);
-
-    io.emit('sync-state', sessionState);
-  });
-
-  socket.on('location-ping', (payload = {}) => {
-    if (typeof payload.lat !== 'number' || typeof payload.lng !== 'number') return;
-    if (Number.isNaN(payload.lat) || Number.isNaN(payload.lng)) return;
-
-    const location = normalizeLocation(payload);
-    if (!location) return;
-
-    sessionState.currentLocation = location;
-    sessionState.locationHistory.push({
-      lat: location.lat,
-      lng: location.lng,
-      timestamp: payload.timestamp || new Date().toISOString()
-    });
-    if (sessionState.locationHistory.length > MAX_LOCATION_HISTORY) {
-      sessionState.locationHistory.splice(
-        0,
-        sessionState.locationHistory.length - MAX_LOCATION_HISTORY
-      );
-    }
-
-    io.emit('location-updated', {
-      currentLocation: sessionState.currentLocation,
-      locationHistory: sessionState.locationHistory
-    });
+  socket.on('unwatch-session', (payload = {}) => {
+    const sessionId = normalizeSessionId(payload.sessionId);
+    if (sessionId) socket.leave(sessionRoom(sessionId));
   });
 
   socket.on('sos-triggered', (payload = {}) => {
-    sessionState.status = 'SOS_ACTIVE';
-    sessionState.triggerReason = payload.reason || 'Voice Distress Triggered';
-    sessionState.triggeredAt = payload.timestamp || new Date().toISOString();
-
-    const location = normalizeLocation(payload.location);
-    if (location) rememberLocation(location);
-
-    io.emit('sos-alert', sessionState);
-    io.emit('sync-state', sessionState);
+    applySosPayload(payload);
   });
 
-  socket.on('evidence-packet', (payload = {}) => {
-    const location = normalizeLocation(payload.location);
-    if (location) rememberLocation(location);
+  socket.on('location-ping', (payload = {}) => {
+    const sessionId = normalizeSessionId(payload.sessionId);
+    const session = sessionId ? sessions[sessionId] : null;
+    if (!session) return;
 
-    const text = typeof payload.transcript === 'string' ? payload.transcript.trim() : '';
-    if (text.length > 0) {
-      const matchedKeywords = findMatchedKeywords(text);
-      sessionState.transcripts.push({
-        id: nextId(),
-        text,
-        isDanger: matchedKeywords.length > 0,
-        matchedKeywords,
-        timestamp: payload.timestamp || new Date().toISOString()
-      });
-    }
+    const lat = normalizeCoordinate(payload.lat, 90);
+    const lng = normalizeCoordinate(payload.lng, 180);
+    if (lat === null || lng === null || (lat === 0 && lng === 0)) return;
 
-    if (
-      typeof payload.audioBase64 === 'string' &&
-      payload.audioBase64.startsWith('data:audio')
-    ) {
-      sessionState.audioClips.push({
-        id: nextId(),
-        audioBase64: payload.audioBase64,
-        timestamp: payload.timestamp || new Date().toISOString()
-      });
-    }
-
-    io.emit('new-evidence', sessionState);
+    addLocation(session, lat, lng, normalizeTimestamp(payload.timestamp));
+    broadcastSession(sessionId);
   });
 
-  socket.on('reset-session', () => {
-    sessionState = freshSessionState();
-    io.emit('sync-state', sessionState);
-  });
+  socket.on('audio-clip', (payload = {}) => {
+    const sessionId = normalizeSessionId(payload.sessionId);
+    const session = sessionId ? sessions[sessionId] : null;
+    if (!session) return;
 
-  socket.on('disconnect', () => {
-    if (socket.id !== sessionState.guardSocketId) return;
+    const audioBase64 = normalizeAudio(payload.audioBase64);
+    if (!audioBase64) return;
 
-    sessionState.deviceConnected = false;
-    if (sessionState.status === 'SOS_ACTIVE') {
-      sessionState.status = 'DISCONNECTED_LOCKED';
-    }
-
-    io.emit('sync-state', sessionState);
+    addAudioClip(session, audioBase64, normalizeTimestamp(payload.timestamp));
+    broadcastSession(sessionId);
   });
 });
 
 /* -------------------------------------------------------------------------- */
-/* REST + static frontend                                                     */
+/* REST API                                                                   */
 /* -------------------------------------------------------------------------- */
 
 app.use(cors());
@@ -247,10 +222,38 @@ app.use(express.json({ limit: '25mb' }));
 app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
-    status: sessionState.status,
-    uptime: process.uptime()
+    status: 'ok',
+    uptime: process.uptime(),
+    sessions: Object.keys(sessions).length
   });
 });
+
+app.post('/api/sos', (req, res) => {
+  const sessionId = normalizeSessionId(req.body && req.body.sessionId);
+  if (!sessionId) {
+    res.status(400).json({ ok: false, error: 'A valid sessionId is required.' });
+    return;
+  }
+
+  applySosPayload(req.body);
+  res.status(201).json({ ok: true, sessionId, session: snapshot(sessionId) });
+});
+
+app.get('/api/session/:sessionId', (req, res) => {
+  const sessionId = normalizeSessionId(req.params.sessionId);
+  const session = sessionId ? snapshot(sessionId) : null;
+
+  if (!session) {
+    res.status(404).json({ ok: false, error: 'Session not found.' });
+    return;
+  }
+
+  res.json({ ok: true, session });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Static frontend + SPA fallback                                             */
+/* -------------------------------------------------------------------------- */
 
 app.use(express.static(CLIENT_DIST));
 
@@ -289,7 +292,7 @@ server.on('error', (err) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log('VoxShield unified server');
+  console.log('VoxShield one-tap emergency server');
   console.log(`  App       : http://localhost:${PORT}`);
   console.log(`  Health    : http://localhost:${PORT}/api/health`);
   console.log(`  Socket.io : ws://localhost:${PORT}/socket.io`);

@@ -2,7 +2,7 @@
   "name": "voxshield",
   "version": "1.0.0",
   "private": true,
-  "description": "VoxShield — voice-first personal safety and live emergency evidence platform.",
+  "description": "VoxShield — one-tap voice-activated emergency with a single live WhatsApp evidence link.",
   "scripts": {
     "install-all": "npm install --prefix server && npm install --prefix client",
     "build": "npm run build --prefix client",
