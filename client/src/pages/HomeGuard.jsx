@@ -91,6 +91,7 @@ export default function HomeGuard() {
   const [clipCount, setClipCount] = useState(0);
   const [notice, setNotice] = useState('');
   const [speechError, setSpeechError] = useState('');
+  const [heardTranscript, setHeardTranscript] = useState('');
   const [activeSection, setActiveSection] = useState('home');
 
   const phoneRef = useRef(phone);
@@ -110,6 +111,7 @@ export default function HomeGuard() {
   const recognitionRef = useRef(null);
   const recognitionStoppedRef = useRef(false);
   const restartTimerRef = useRef(null);
+  const isGuardActiveRef = useRef(false);
   const geoWatchRef = useRef(null);
   const geoPollRef = useRef(null);
   const bestLocationRef = useRef(null);
@@ -382,6 +384,7 @@ export default function HomeGuard() {
 
   const beginSpeech = useCallback(() => {
     const SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
     setSpeechError('');
 
     if (!SpeechRecognitionCtor) {
@@ -393,10 +396,14 @@ export default function HomeGuard() {
 
     try {
       const recognition = new SpeechRecognitionCtor();
-      recognition.continuous = true;
+      recognition.continuous = !isMobile;
       recognition.interimResults = true;
-      recognition.lang = 'en-IN';
-      recognition.maxAlternatives = 1;
+      try {
+        recognition.lang = 'en-IN';
+      } catch (error) {
+        recognition.lang = 'en-US';
+      }
+      recognition.maxAlternatives = 3;
 
       recognition.onstart = () => {
         helpIndexRef.current.clear();
@@ -404,13 +411,15 @@ export default function HomeGuard() {
 
       recognition.onresult = (event) => {
         const results = event.results;
-        if (!results) return;
+        if (!results || !isGuardActiveRef.current || recognitionStoppedRef.current) return;
 
-        for (let index = event.resultIndex; index < results.length; index += 1) {
+        const transcriptParts = [];
+        for (let index = 0; index < results.length; index += 1) {
           const alternative = results[index] && results[index][0];
           if (!alternative || typeof alternative.transcript !== 'string') continue;
 
-          const matches = alternative.transcript.toLowerCase().match(/\bhelp\b/g);
+          transcriptParts.push(alternative.transcript.trim());
+          const matches = alternative.transcript.match(/\b(?:help|hel|held)\b/gi);
           const count = matches ? matches.length : 0;
           const processed = helpIndexRef.current.get(index) || 0;
 
@@ -419,26 +428,41 @@ export default function HomeGuard() {
             registerHelp(count - processed);
           }
         }
+        setHeardTranscript(transcriptParts.join(' ').trim().slice(-120));
       };
 
       recognition.onerror = (event) => {
         if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-          setSpeechError('Microphone and speech permission are required for “Help” detection.');
+          recognitionStoppedRef.current = true;
+          if (restartTimerRef.current) {
+            window.clearTimeout(restartTimerRef.current);
+            restartTimerRef.current = null;
+          }
+          setSpeechError(
+            'Allow Microphone permission for VoxShield in Chrome settings, then restart Guard to enable voice detection.'
+          );
         } else if (event.error === 'network') {
           setSpeechError('Speech recognition needs an internet connection.');
         }
       };
 
       recognition.onend = () => {
-        if (recognitionStoppedRef.current || modeRef.current === 'setup') return;
+        if (!isGuardActiveRef.current || sosActiveRef.current || recognitionStoppedRef.current) {
+          return;
+        }
+        if (restartTimerRef.current) window.clearTimeout(restartTimerRef.current);
         restartTimerRef.current = window.setTimeout(() => {
-          if (recognitionStoppedRef.current || modeRef.current === 'setup') return;
+          if (!isGuardActiveRef.current || sosActiveRef.current || recognitionStoppedRef.current) {
+            return;
+          }
           try {
             recognition.start();
           } catch (error) {
-            /* already restarted */
+            if (error?.name !== 'InvalidStateError') {
+              setSpeechError('Voice recognition could not restart. Please restart Guard.');
+            }
           }
-        }, 350);
+        }, 250);
       };
 
       recognitionRef.current = recognition;
@@ -547,6 +571,7 @@ export default function HomeGuard() {
   }, []);
 
   const stopEverything = useCallback(() => {
+    isGuardActiveRef.current = false;
     recognitionStoppedRef.current = true;
 
     if (restartTimerRef.current) {
@@ -643,6 +668,9 @@ export default function HomeGuard() {
     latestPreSosClipRef.current = null;
     pendingFlushRef.current = null;
     sosActiveRef.current = false;
+    isGuardActiveRef.current = true;
+    recognitionStoppedRef.current = false;
+    setHeardTranscript('');
     bestLocationRef.current = null;
     positionRef.current = null;
     setPosition(null);
@@ -655,6 +683,8 @@ export default function HomeGuard() {
     setMode('active');
 
     recordingEnabledRef.current = true;
+
+    beginSpeech();
 
     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
       try {
@@ -675,7 +705,6 @@ export default function HomeGuard() {
     }
 
     startGps();
-    beginSpeech();
     void requestWakeLock();
   }, [beginSpeech, requestWakeLock, startClipCycle, startGps]);
 
@@ -846,7 +875,9 @@ export default function HomeGuard() {
               ))}
             </div>
             <p className="mt-2 text-center text-[10px] uppercase tracking-[0.22em] text-white/40">
-              Segments light only when “Help” is spoken
+              {heardTranscript
+                ? `Heard: ${heardTranscript}`
+                : 'Segments light only when “Help” is spoken'}
             </p>
           </div>
 
